@@ -639,6 +639,381 @@ static void protocol_failure(const vless_config_t *config, const vless_response_
     }
 }
 
+#define UDP_ASSOCIATE_IDLE_MS 120000
+#define UDP_FRAME_MAX 65537U
+#define UDP_RECV_BUF_SIZE 66000U
+
+typedef struct {
+    int udp_fd;
+    int cfd;
+    int have_client;
+    struct sockaddr_in client_addr;
+    socklen_t client_addr_len;
+    char target_host[256];
+    uint16_t target_port;
+    int upstream_state;
+    int response_pending;
+    vless_response_t response;
+    tls13_conn_t *tls;
+    vless_encryption_conn_t *encryption;
+    uint8_t *rx;
+    size_t rx_len;
+    uint8_t *udp_buf;
+    uint8_t *tx_frame;
+    uint8_t *down_buf;
+} udp_assoc_t;
+
+static int udp_parse_request(const uint8_t *buf, size_t len, char *host, size_t host_cap,
+                             uint16_t *port, size_t *data_off) {
+    if (len < 6 || buf[0] != 0x00 || buf[1] != 0x00 || buf[2] != 0x00) return -1;
+    uint8_t atyp = buf[3];
+    size_t off = 4;
+    if (atyp == 0x01) {
+        if (len < off + 4 + 2) return -1;
+        if (inet_ntop(AF_INET, buf + off, host, (socklen_t)host_cap) == NULL) return -1;
+        off += 4;
+    } else if (atyp == 0x03) {
+        if (len < off + 1) return -1;
+        uint8_t dlen = buf[off++];
+        if (dlen == 0 || (size_t)dlen + 1 > host_cap || len < off + dlen + 2) return -1;
+        memcpy(host, buf + off, dlen);
+        host[dlen] = '\0';
+        if (!socks5_domain_valid(buf + off, dlen)) return -1;
+        off += dlen;
+    } else if (atyp == 0x04) {
+        if (len < off + 16 + 2) return -1;
+        if (inet_ntop(AF_INET6, buf + off, host, (socklen_t)host_cap) == NULL) return -1;
+        off += 16;
+    } else {
+        return -1;
+    }
+    *port = (uint16_t)((buf[off] << 8) | buf[off + 1]);
+    if (*port == 0) return -1;
+    *data_off = off + 2;
+    return *data_off <= len ? 0 : -1;
+}
+
+static void udp_assoc_rx_append(udp_assoc_t *a, const uint8_t *data, size_t len) {
+    if (a->rx_len + len > UDP_FRAME_MAX) {
+        a->upstream_state = -1;
+        return;
+    }
+    memcpy(a->rx + a->rx_len, data, len);
+    a->rx_len += len;
+}
+
+static size_t udp_socks5_header(uint8_t *out, const char *host, uint16_t port) {
+    struct in_addr in4;
+    struct in6_addr in6;
+    out[0] = 0x00;
+    out[1] = 0x00;
+    out[2] = 0x00;
+    size_t off = 3;
+    if (inet_pton(AF_INET, host, &in4) == 1) {
+        out[off++] = 0x01;
+        memcpy(out + off, &in4, 4);
+        off += 4;
+    } else if (inet_pton(AF_INET6, host, &in6) == 1) {
+        out[off++] = 0x04;
+        memcpy(out + off, &in6, 16);
+        off += 16;
+    } else {
+        size_t dlen = strlen(host);
+        out[off++] = 0x03;
+        out[off++] = (uint8_t)dlen;
+        memcpy(out + off, host, dlen);
+        off += dlen;
+    }
+    out[off++] = (uint8_t)(port >> 8);
+    out[off++] = (uint8_t)port;
+    return off;
+}
+
+static int udp_assoc_rx_drain(udp_assoc_t *a) {
+    while (a->rx_len >= 2) {
+        size_t plen = ((size_t)a->rx[0] << 8) | a->rx[1];
+        if (plen == 0) {
+            memmove(a->rx, a->rx + 2, a->rx_len - 2);
+            a->rx_len -= 2;
+            continue;
+        }
+        if (plen > 65535 || a->rx_len < 2 + plen) return 0;
+        size_t hlen = udp_socks5_header(a->down_buf, a->target_host, a->target_port);
+        if (plen > UDP_FRAME_MAX - hlen) return -1;
+        memcpy(a->down_buf + hlen, a->rx + 2, plen);
+        if (sendto(a->udp_fd, a->down_buf, hlen + plen, 0,
+                   (struct sockaddr *)&a->client_addr, a->client_addr_len) < 0) {
+            return -1;
+        }
+        memmove(a->rx, a->rx + 2 + plen, a->rx_len - 2 - plen);
+        a->rx_len -= 2 + plen;
+    }
+    return 0;
+}
+
+static void udp_assoc_fail(udp_assoc_t *a, const char *message, int cause) {
+    connection_log_failure(message, NULL, connection_failure(cause ? cause : EIO));
+    a->upstream_state = -1;
+}
+
+static int udp_upstream_connect(udp_assoc_t *a, const vless_config_t *cfg,
+                                const uint8_t *first_frame, size_t first_frame_len) {
+    char err[256] = {0};
+    core_deadline_begin(g_connect_timeout_ms);
+    if (tls13_reality_connect(cfg, &a->tls, err, sizeof(err)) != 0) {
+        connection_log_failure("UDP upstream connect failed", err, connection_failure(errno));
+        core_deadline_end();
+        return -1;
+    }
+    core_trace_stage(CORE_TRACE_PROTOCOL);
+    if (cfg->encryption_enabled &&
+        vless_encryption_connect(cfg, a->tls, &a->encryption, err, sizeof(err)) != 0) {
+        connection_log_failure("VLESS encryption handshake failed", err,
+                                core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_PROTOCOL, errno ? errno : EPROTO));
+        upstream_close(a->tls, a->encryption, NULL);
+        a->tls = NULL;
+        core_deadline_end();
+        return -1;
+    }
+    if (vless_send_request_cmd(a->tls, a->encryption, cfg, a->target_host,
+                               a->target_port, 0x02) != 0) {
+        connection_log_failure("VLESS UDP request send failed", NULL, connection_failure(errno));
+        upstream_close(a->tls, a->encryption, NULL);
+        a->tls = NULL;
+        core_deadline_end();
+        return -1;
+    }
+    if (first_frame_len &&
+        upstream_write(a->tls, a->encryption, NULL, first_frame, first_frame_len) != 0) {
+        connection_log_failure("VLESS UDP first packet send failed", NULL, connection_failure(errno));
+        upstream_close(a->tls, a->encryption, NULL);
+        a->tls = NULL;
+        core_deadline_end();
+        return -1;
+    }
+    if (tls13_flush(a->tls)) {
+        connection_log_failure("VLESS UDP request flush failed", NULL, connection_failure(errno));
+        upstream_close(a->tls, a->encryption, NULL);
+        a->tls = NULL;
+        core_deadline_end();
+        return -1;
+    }
+    vc_log_info("udp", "VLESS UDP request sent target=%s:%u", a->target_host, (unsigned)a->target_port);
+    if (tls13_start_relay(a->tls)) {
+        connection_log_failure("VLESS UDP relay start failed", NULL, connection_failure(errno));
+        upstream_close(a->tls, a->encryption, NULL);
+        a->tls = NULL;
+        core_deadline_end();
+        return -1;
+    }
+    a->response_pending = 1;
+    memset(&a->response, 0, sizeof(a->response));
+    return 0;
+}
+
+static void udp_associate_run(client_ctx_t *ctx, int cfd) {
+    vless_config_t *cfg = &ctx->cfg;
+    udp_assoc_t a;
+    memset(&a, 0, sizeof(a));
+    a.cfd = cfd;
+    a.upstream_state = 0;
+
+    if (cfg->protocol != CORE_PROTOCOL_VLESS ||
+        strcmp(cfg->flow, "xtls-rprx-vision") == 0) {
+        socks5_send_failure(cfd, 0x07);
+        close(cfd);
+        return;
+    }
+
+    a.udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (a.udp_fd < 0) {
+        socks5_send_failure(cfd, 0x01);
+        close(cfd);
+        return;
+    }
+    struct sockaddr_in local;
+    memset(&local, 0, sizeof(local));
+    local.sin_family = AF_INET;
+    local.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    local.sin_port = 0;
+    if (bind(a.udp_fd, (struct sockaddr *)&local, sizeof(local)) != 0) {
+        close(a.udp_fd);
+        socks5_send_failure(cfd, 0x01);
+        close(cfd);
+        return;
+    }
+    socklen_t local_len = sizeof(local);
+    if (getsockname(a.udp_fd, (struct sockaddr *)&local, &local_len) != 0) {
+        close(a.udp_fd);
+        socks5_send_failure(cfd, 0x01);
+        close(cfd);
+        return;
+    }
+    if (socks5_send_udp_bind(cfd, ntohl(local.sin_addr.s_addr), ntohs(local.sin_port)) != 0) {
+        close(a.udp_fd);
+        close(cfd);
+        return;
+    }
+
+    a.rx = malloc(UDP_FRAME_MAX);
+    a.udp_buf = malloc(UDP_RECV_BUF_SIZE);
+    a.tx_frame = malloc(UDP_FRAME_MAX);
+    a.down_buf = malloc(UDP_FRAME_MAX + 300);
+    if (!a.rx || !a.udp_buf || !a.tx_frame || !a.down_buf) {
+        free(a.rx); free(a.udp_buf); free(a.tx_frame); free(a.down_buf);
+        close(a.udp_fd);
+        close(cfd);
+        return;
+    }
+
+    uint64_t last_activity = core_now_ms();
+    uint8_t rbuf[16384];
+    int done = 0;
+    while (!done) {
+        int tfd = (a.upstream_state == 1 && a.tls) ? tls13_get_fd(a.tls) : -1;
+        int write_wanted = tfd >= 0 && tls13_needs_write(a.tls);
+        struct pollfd fds[2] = {
+            {.fd = a.udp_fd, .events = POLLIN},
+            {.fd = tfd, .events = (short)(POLLIN | (write_wanted ? POLLOUT : 0))}
+        };
+        int idle_left = UDP_ASSOCIATE_IDLE_MS - (int)(core_now_ms() - last_activity);
+        if (idle_left < 0) idle_left = 0;
+        int tmo = tls13_idle_timeout(a.tls);
+        if (tmo < 0 || tmo > idle_left) tmo = idle_left;
+        int s = core_poll(fds, 2, tmo);
+        if (s < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (core_now_ms() - last_activity >= (uint64_t)UDP_ASSOCIATE_IDLE_MS) break;
+
+        if (a.upstream_state == 1 && a.tls) {
+            if (tls13_tick(a.tls) || tls13_flush(a.tls)) {
+                udp_assoc_fail(&a, "UDP upstream transport failure", errno);
+                break;
+            }
+        }
+
+        if (a.response_pending && core_deadline_active() && !core_deadline_remaining()) {
+            connection_log_failure("VLESS UDP response deadline expired", NULL,
+                                   core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_DEADLINE, ETIMEDOUT));
+            break;
+        }
+
+        if (a.upstream_state == 1 && a.tls &&
+            (tls13_has_pending_app(a.tls) || vless_encryption_has_pending_input(a.encryption) ||
+             (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))) {
+            last_activity = core_now_ms();
+            for (;;) {
+                size_t got = 0;
+                int rc = upstream_read(a.tls, a.encryption, NULL, rbuf, sizeof(rbuf), &got);
+                if (rc < 0) {
+                    udp_assoc_fail(&a, "UDP upstream read failed", errno);
+                    break;
+                }
+                if (rc > 0 || !got) {
+                    if (!got && rc == 0) udp_assoc_fail(&a, "UDP upstream closed", 0);
+                    break;
+                }
+                if (a.response_pending) {
+                    size_t consumed = 0;
+                    int parsed = vless_consume_response(&a.response, rbuf, got, &consumed);
+                    if (parsed < 0) {
+                        connection_log_failure("VLESS UDP response read failed", "invalid version",
+                                               core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_PROTOCOL, EPROTO));
+                        a.upstream_state = -1;
+                        break;
+                    }
+                    got -= consumed;
+                    if (got) memmove(rbuf, rbuf + consumed, got);
+                    if (!parsed) break;
+                    a.response_pending = 0;
+                    core_deadline_end();
+                    core_trace_stage(CORE_TRACE_CARRY);
+                    if (!got) break;
+                }
+                udp_assoc_rx_append(&a, rbuf, got);
+                vc_log_debug("udp", "upstream read %zu bytes (rx_len=%zu)", got, a.rx_len);
+                if (udp_assoc_rx_drain(&a)) {
+                    udp_assoc_fail(&a, "UDP client send failed", errno);
+                    break;
+                }
+                if (a.rx_len >= UDP_FRAME_MAX - sizeof(rbuf)) break;
+            }
+            if (a.upstream_state != 1) break;
+        }
+
+        if (!(fds[0].revents & POLLIN)) continue;
+        for (;;) {
+            struct sockaddr_in src;
+            socklen_t src_len = sizeof(src);
+            ssize_t n = recvfrom(a.udp_fd, a.udp_buf, UDP_RECV_BUF_SIZE, MSG_DONTWAIT,
+                                 (struct sockaddr *)&src, &src_len);
+            if (n <= 0) break;
+            last_activity = core_now_ms();
+            if (!a.have_client) {
+                a.client_addr = src;
+                a.client_addr_len = src_len;
+                a.have_client = 1;
+            } else if (src.sin_addr.s_addr != a.client_addr.sin_addr.s_addr ||
+                       src.sin_port != a.client_addr.sin_port) {
+                continue;
+            }
+
+            char host[256];
+            uint16_t port = 0;
+            size_t data_off = 0;
+            if (udp_parse_request(a.udp_buf, (size_t)n, host, sizeof(host), &port, &data_off) != 0) {
+                continue;
+            }
+            size_t data_len = (size_t)n - data_off;
+            if (data_len > 65535) continue;
+
+            a.tx_frame[0] = (uint8_t)(data_len >> 8);
+            a.tx_frame[1] = (uint8_t)data_len;
+            memcpy(a.tx_frame + 2, a.udp_buf + data_off, data_len);
+            size_t frame_len = data_len + 2;
+
+            if (a.upstream_state == 0) {
+                char routed_host[256];
+                int matched_rule = -1;
+                route_action_t route = routing_decide(&g_routing, host, port, NULL,
+                                                      routed_host, sizeof(routed_host),
+                                                      &matched_rule);
+                if (route != ROUTE_ACTION_PROXY) {
+                    vc_log_error("routing", "UDP associate target %s:%u action=%s unsupported",
+                                 host, (unsigned)port, routing_action_name(route));
+                    goto udp_done;
+                }
+                snprintf(a.target_host, sizeof(a.target_host), "%s", host);
+                a.target_port = port;
+                a.upstream_state = udp_upstream_connect(&a, cfg, a.tx_frame, frame_len) == 0 ? 1 : -1;
+                if (a.upstream_state != 1) goto udp_done;
+                continue;
+            }
+            if (a.upstream_state != 1) continue;
+            if (strcmp(host, a.target_host) != 0 || port != a.target_port) continue;
+
+            if (!tls13_reserve_write(a.tls, UDP_FRAME_MAX)) continue;
+            int wrc = upstream_write(a.tls, a.encryption, NULL, a.tx_frame, frame_len);
+            tls13_release_write(a.tls);
+            if (wrc != 0 || tls13_flush(a.tls)) {
+                udp_assoc_fail(&a, "UDP upstream write failed", errno);
+                break;
+            }
+        }
+        if (a.upstream_state == -1) break;
+    }
+
+udp_done:
+    if (a.tls) {
+        upstream_close(a.tls, a.encryption, NULL);
+    }
+    free(a.rx); free(a.udp_buf); free(a.tx_frame); free(a.down_buf);
+    close(a.udp_fd);
+    close(cfd);
+}
+
 static void *client_worker_run(void *arg,core_relay_memory_t *memory,uint8_t first_payload[CORE_RELAY_MINIMUM]) {
     client_ctx_t *ctx = (client_ctx_t *)arg;
     int cfd = ctx->client_fd;
@@ -647,6 +1022,10 @@ static void *client_worker_run(void *arg,core_relay_memory_t *memory,uint8_t fir
     char target_host[512];
     uint16_t target_port = 0;
     int negotiation_result = socks5_negotiate_and_get_target(cfd, target_host, sizeof(target_host), &target_port);
+    if (negotiation_result == SOCKS5_UDP_ASSOCIATE) {
+        udp_associate_run(ctx, cfd);
+        return NULL;
+    }
     if (negotiation_result != 0) {
         if (negotiation_result != SOCKS5_NEGOTIATION_REJECTED) socks5_send_failure(cfd,socks5_request_reply(negotiation_result));
         close(cfd);

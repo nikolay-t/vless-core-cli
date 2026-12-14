@@ -20,6 +20,9 @@ The transport matrix below applies to VLESS, Trojan, VMess AEAD, and Shadowsocks
 SOCKS5 is a separate upstream protocol with optional username/password
 authentication. It does not use the transport matrix above.
 
+UDP is experimentally supported for VLESS only in this fork with SOCKS5 UDP ASSOCIATE.
+See [VLESS UDP support](VLESS_UDP.md) for more details.
+
 ### Protocols and encryption
 
 - **VLESS:** `encryption=none` or supported VLESS Encryption settings, with

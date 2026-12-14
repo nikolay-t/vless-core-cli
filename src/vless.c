@@ -34,7 +34,7 @@ static int append_byte(uint8_t *buf, size_t cap, size_t *off, uint8_t v) {
     return append(buf, cap, off, &v, 1);
 }
 
-int vless_build_request(uint8_t *packet, size_t cap, size_t *out_len, const vless_config_t *cfg, const char *target_host, uint16_t target_port) {
+int vless_build_request_cmd(uint8_t *packet, size_t cap, size_t *out_len, const vless_config_t *cfg, const char *target_host, uint16_t target_port, uint8_t command) {
     size_t off = 0;
 
     if (out_len == NULL) {
@@ -64,7 +64,7 @@ int vless_build_request(uint8_t *packet, size_t cap, size_t *out_len, const vles
         return -1;
     }
 
-    if (append_byte(packet, cap, &off, 0x01) != 0 || append_byte(packet, cap, &off, (uint8_t)(target_port >> 8)) != 0 ||
+    if (append_byte(packet, cap, &off, command) != 0 || append_byte(packet, cap, &off, (uint8_t)(target_port >> 8)) != 0 ||
         append_byte(packet, cap, &off, (uint8_t)(target_port & 0xFF)) != 0) {
         return -1;
     }
@@ -94,13 +94,17 @@ int vless_build_request(uint8_t *packet, size_t cap, size_t *out_len, const vles
     return 0;
 }
 
-int vless_send_request(tls13_conn_t *tls, vless_encryption_conn_t *encryption,
-                       const vless_config_t *cfg, const char *target_host,
-                       uint16_t target_port) {
+int vless_build_request(uint8_t *packet, size_t cap, size_t *out_len, const vless_config_t *cfg, const char *target_host, uint16_t target_port) {
+    return vless_build_request_cmd(packet, cap, out_len, cfg, target_host, target_port, 0x01);
+}
+
+int vless_send_request_cmd(tls13_conn_t *tls, vless_encryption_conn_t *encryption,
+                           const vless_config_t *cfg, const char *target_host,
+                           uint16_t target_port, uint8_t command) {
     uint8_t packet[2048];
     size_t packet_len = 0;
 
-    if (vless_build_request(packet, sizeof(packet), &packet_len, cfg, target_host, target_port) != 0) {
+    if (vless_build_request_cmd(packet, sizeof(packet), &packet_len, cfg, target_host, target_port, command) != 0) {
         return -1;
     }
 
@@ -108,6 +112,12 @@ int vless_send_request(tls13_conn_t *tls, vless_encryption_conn_t *encryption,
         return vless_encryption_write(encryption, packet, packet_len);
     }
     return tls13_write_app(tls, packet, packet_len);
+}
+
+int vless_send_request(tls13_conn_t *tls, vless_encryption_conn_t *encryption,
+                       const vless_config_t *cfg, const char *target_host,
+                       uint16_t target_port) {
+    return vless_send_request_cmd(tls, encryption, cfg, target_host, target_port, 0x01);
 }
 
 int vless_read_response(tls13_conn_t *tls,

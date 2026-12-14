@@ -70,6 +70,19 @@ int socks5_send_success(int fd) {
     return write_exact(fd, resp, sizeof(resp));
 }
 
+int socks5_send_udp_bind(int fd, uint32_t bind_addr, uint16_t bind_port) {
+    uint8_t resp[10] = {0x05, 0x00, 0x00, 0x01,
+                        (uint8_t)(bind_addr >> 24), (uint8_t)(bind_addr >> 16),
+                        (uint8_t)(bind_addr >> 8), (uint8_t)bind_addr,
+                        (uint8_t)(bind_port >> 8), (uint8_t)bind_port};
+    core_deadline_scope_t scope;
+    if (core_deadline_scope_begin(&scope,100)) return -1;
+    int result = write_exact(fd, resp, sizeof(resp));
+    int saved=errno;
+    core_deadline_scope_end(&scope); errno=saved;
+    return result;
+}
+
 static int negotiate_target(int fd, char *host, size_t host_cap, uint16_t *port) {
     if (host == NULL || host_cap == 0 || port == NULL) {
         return -1;
@@ -106,7 +119,8 @@ static int negotiate_target(int fd, char *host, size_t host_cap, uint16_t *port)
     if (req_head[0] != 0x05 || req_head[2] != 0x00) {
         return -1;
     }
-    if (req_head[1] != 0x01) return SOCKS5_COMMAND_UNSUPPORTED;
+    int udp_associate = req_head[1] == 0x03;
+    if (req_head[1] != 0x01 && !udp_associate) return SOCKS5_COMMAND_UNSUPPORTED;
 
     uint8_t atyp = req_head[3];
     if (atyp == 0x01) {
@@ -147,6 +161,7 @@ static int negotiate_target(int fd, char *host, size_t host_cap, uint16_t *port)
         return -1;
     }
     *port = (uint16_t)((pbuf[0] << 8) | pbuf[1]);
+    if (udp_associate) return SOCKS5_UDP_ASSOCIATE;
     return *port ? 0 : -1;
 }
 
