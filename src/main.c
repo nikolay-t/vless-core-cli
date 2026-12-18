@@ -1,7 +1,9 @@
+#define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <ctype.h>
 #include <errno.h>
 #include <limits.h>
+#include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
 #include <signal.h>
@@ -34,6 +36,7 @@
 #include "trojan.h"
 #include "protocol_stream.h"
 #include "relay_memory.h"
+#include "xudp.h"
 
 #define VLESS_CORE_VERSION "2.0.2"
 #ifndef VLESS_CORE_COMMIT
@@ -639,9 +642,38 @@ static void protocol_failure(const vless_config_t *config, const vless_response_
     }
 }
 
-#define UDP_ASSOCIATE_IDLE_MS 120000
+#define UDP_ASSOCIATE_IDLE_MS 300000
+#define UDP_FLOW_IDLE_MS 300000
+#define UDP_MAX_FLOWS 8
 #define UDP_FRAME_MAX 65537U
+#define UDP_STREAM_MAX (UDP_FRAME_MAX + 2048U)
 #define UDP_RECV_BUF_SIZE 66000U
+
+/* One upstream connection per UDP target. All per-connection state
+ * (TLS, VLESS response, RX accumulator, Vision contexts) lives here;
+ * the association only owns client-facing state and shared buffers. */
+typedef struct {
+    int state; /* 0 = free slot, 1 = connected */
+    int direct; /* ROUTE_ACTION_DIRECT: local UDP socket, no upstream */
+    int direct_fd;
+    char target_host[256];
+    uint16_t target_port;
+    uint64_t last_activity;
+    uint64_t response_deadline;
+    int response_pending;
+    vless_response_t response;
+    tls13_conn_t *tls;
+    vless_encryption_conn_t *encryption;
+    uint8_t *rx;
+    size_t rx_len;
+    int allow_raw_vision;
+    int upstream_direct;
+    int upstream_enc_direct;
+    int downstream_direct;
+    int downstream_enc_direct;
+    vision_wrap_t vwrap;
+    vision_unpad_t vunpad;
+} udp_flow_t;
 
 typedef struct {
     int udp_fd;
@@ -649,18 +681,11 @@ typedef struct {
     int have_client;
     struct sockaddr_in client_addr;
     socklen_t client_addr_len;
-    char target_host[256];
-    uint16_t target_port;
-    int upstream_state;
-    int response_pending;
-    vless_response_t response;
-    tls13_conn_t *tls;
-    vless_encryption_conn_t *encryption;
-    uint8_t *rx;
-    size_t rx_len;
+    udp_flow_t flows[UDP_MAX_FLOWS];
     uint8_t *udp_buf;
     uint8_t *tx_frame;
     uint8_t *down_buf;
+    int use_mux;
 } udp_assoc_t;
 
 static int udp_parse_request(const uint8_t *buf, size_t len, char *host, size_t host_cap,
@@ -693,13 +718,47 @@ static int udp_parse_request(const uint8_t *buf, size_t len, char *host, size_t 
     return *data_off <= len ? 0 : -1;
 }
 
-static void udp_assoc_rx_append(udp_assoc_t *a, const uint8_t *data, size_t len) {
-    if (a->rx_len + len > UDP_FRAME_MAX) {
-        a->upstream_state = -1;
-        return;
+static void udp_flow_close(udp_flow_t *f, int use_mux) {
+    if (f->direct) {
+        close(f->direct_fd);
     }
-    memcpy(a->rx + a->rx_len, data, len);
-    a->rx_len += len;
+    if (f->tls) {
+        upstream_close(f->tls, f->encryption, NULL);
+    }
+    f->tls = NULL;
+    f->encryption = NULL;
+    free(f->rx);
+    f->rx = NULL;
+    f->rx_len = 0;
+    if (use_mux) {
+        vision_unpad_free(&f->vunpad);
+    }
+    memset(f, 0, sizeof(*f));
+}
+
+static udp_flow_t *udp_flow_find(udp_assoc_t *a, const char *host, uint16_t port) {
+    for (int i = 0; i < UDP_MAX_FLOWS; i++) {
+        udp_flow_t *f = &a->flows[i];
+        if (f->state == 1 && f->target_port == port &&
+            strcmp(f->target_host, host) == 0) {
+            return f;
+        }
+    }
+    return NULL;
+}
+
+static udp_flow_t *udp_flow_alloc(udp_assoc_t *a) {
+    for (int i = 0; i < UDP_MAX_FLOWS; i++) {
+        if (a->flows[i].state == 0) return &a->flows[i];
+    }
+    return NULL;
+}
+
+static int udp_flow_rx_append(udp_flow_t *f, const uint8_t *data, size_t len) {
+    if (f->rx_len + len > UDP_STREAM_MAX) return -1;
+    memcpy(f->rx + f->rx_len, data, len);
+    f->rx_len += len;
+    return 0;
 }
 
 static size_t udp_socks5_header(uint8_t *out, const char *host, uint16_t port) {
@@ -729,85 +788,253 @@ static size_t udp_socks5_header(uint8_t *out, const char *host, uint16_t port) {
     return off;
 }
 
-static int udp_assoc_rx_drain(udp_assoc_t *a) {
-    while (a->rx_len >= 2) {
-        size_t plen = ((size_t)a->rx[0] << 8) | a->rx[1];
+static int udp_assoc_rx_drain_plain(udp_assoc_t *a, udp_flow_t *f) {
+    while (f->rx_len >= 2) {
+        size_t plen = ((size_t)f->rx[0] << 8) | f->rx[1];
         if (plen == 0) {
-            memmove(a->rx, a->rx + 2, a->rx_len - 2);
-            a->rx_len -= 2;
+            memmove(f->rx, f->rx + 2, f->rx_len - 2);
+            f->rx_len -= 2;
             continue;
         }
-        if (plen > 65535 || a->rx_len < 2 + plen) return 0;
-        size_t hlen = udp_socks5_header(a->down_buf, a->target_host, a->target_port);
+        if (plen > 65535 || f->rx_len < 2 + plen) return 0;
+        size_t hlen = udp_socks5_header(a->down_buf, f->target_host, f->target_port);
         if (plen > UDP_FRAME_MAX - hlen) return -1;
-        memcpy(a->down_buf + hlen, a->rx + 2, plen);
+        memcpy(a->down_buf + hlen, f->rx + 2, plen);
         if (sendto(a->udp_fd, a->down_buf, hlen + plen, 0,
                    (struct sockaddr *)&a->client_addr, a->client_addr_len) < 0) {
             return -1;
         }
-        memmove(a->rx, a->rx + 2 + plen, a->rx_len - 2 - plen);
-        a->rx_len -= 2 + plen;
+        memmove(f->rx, f->rx + 2 + plen, f->rx_len - 2 - plen);
+        f->rx_len -= 2 + plen;
     }
     return 0;
 }
 
-static void udp_assoc_fail(udp_assoc_t *a, const char *message, int cause) {
-    connection_log_failure(message, NULL, connection_failure(cause ? cause : EIO));
-    a->upstream_state = -1;
+/* Returns 0 ok, -1 error, -2 remote End (clean flow shutdown). */
+static int udp_assoc_rx_drain_mux(udp_assoc_t *a, udp_flow_t *f) {
+    for (;;) {
+        size_t consumed = 0, plen = 0;
+        const uint8_t *pay = NULL;
+        int closed = 0;
+        int r = xudp_next_frame(f->rx, f->rx_len, &consumed, &pay, &plen, &closed);
+        if (r == 0) return 0;
+        if (r < 0) {
+            if (r == -2) return -2;
+            return -1;
+        }
+        if (consumed == 0 || consumed > f->rx_len) return -1;
+        memmove(f->rx, f->rx + consumed, f->rx_len - consumed);
+        f->rx_len -= consumed;
+        if (r == 2) continue;
+        size_t hlen = udp_socks5_header(a->down_buf, f->target_host, f->target_port);
+        if (plen > UDP_FRAME_MAX - hlen) return -1;
+        memcpy(a->down_buf + hlen, pay, plen);
+        if (sendto(a->udp_fd, a->down_buf, hlen + plen, 0,
+                   (struct sockaddr *)&a->client_addr, a->client_addr_len) < 0) {
+            return -1;
+        }
+    }
 }
 
-static int udp_upstream_connect(udp_assoc_t *a, const vless_config_t *cfg,
+static int udp_assoc_rx_drain(udp_assoc_t *a, udp_flow_t *f) {
+    return a->use_mux ? udp_assoc_rx_drain_mux(a, f) : udp_assoc_rx_drain_plain(a, f);
+}
+
+/* Write one already-framed datagram (VLESS UDP [u16 len] or XUDP frame)
+ * upstream, applying Vision wrapping / raw-direct transitions as needed.
+ * Returns 0 on success. */
+static int udp_upstream_send(udp_assoc_t *a, udp_flow_t *f,
+                             const uint8_t *frame, size_t frame_len) {
+    core_relay_buffer_t wrapped = {0};
+    const uint8_t *data = frame;
+    size_t dlen = frame_len;
+    if (a->use_mux && f->vwrap.padding_active && !f->upstream_direct) {
+        if (vision_wrap_payload_buffer(&f->vwrap, frame, frame_len, &wrapped) != 0) {
+            core_relay_buffer_clear(&wrapped);
+            return -1;
+        }
+        data = wrapped.data;
+        dlen = wrapped.length;
+    }
+    int rc;
+    if (f->upstream_enc_direct) {
+        rc = vless_encryption_write_raw(f->encryption, data, dlen);
+    } else if (f->upstream_direct) {
+        rc = tls13_write_raw(f->tls, data, dlen);
+    } else {
+        if (!tls13_reserve_write(f->tls, dlen ? dlen : 1)) {
+            core_relay_buffer_clear(&wrapped);
+            return -1;
+        }
+        rc = upstream_write(f->tls, f->encryption, NULL, data, dlen);
+        tls13_release_write(f->tls);
+    }
+    core_relay_buffer_clear(&wrapped);
+    if (rc != 0) return -1;
+    if (a->use_mux && f->vwrap.direct_sent &&
+        !f->upstream_direct && !f->upstream_enc_direct) {
+        if (f->encryption) f->upstream_enc_direct = 1;
+        else if (f->allow_raw_vision) f->upstream_direct = 1;
+    }
+    return tls13_flush(f->tls) ? -1 : 0;
+}
+
+/* Feed bytes read from upstream through the Vision unpad stage (mux mode)
+ * and append resulting plaintext (XUDP frames) to the flow RX accumulator. */
+static int udp_vision_feed(udp_assoc_t *a, udp_flow_t *f,
+                           const uint8_t *data, size_t len) {
+    (void)a;
+    if (f->downstream_direct || f->downstream_enc_direct) {
+        return udp_flow_rx_append(f, data, len);
+    }
+    if (f->allow_raw_vision && tls13_reality_is_raw_direct(f->tls)) {
+        vision_observe_tls(&f->vwrap, 1, data, len);
+        int rc = udp_flow_rx_append(f, data, len);
+        f->downstream_direct = 1;
+        return rc;
+    }
+    if (vision_unpad_is_raw(&f->vunpad)) {
+        vision_observe_tls(&f->vwrap, 1, data, len);
+        return udp_flow_rx_append(f, data, len);
+    }
+    core_relay_buffer_t plain = {0};
+    int switch_to_direct = 0;
+    if (vision_unpad_feed_buffer(&f->vunpad, data, len, &plain, &switch_to_direct) != 0) {
+        core_relay_buffer_clear(&plain);
+        return -1;
+    }
+    vision_observe_tls(&f->vwrap, 1, plain.data, plain.length);
+    int rc = plain.length ? udp_flow_rx_append(f, plain.data, plain.length) : 0;
+    core_relay_buffer_clear(&plain);
+    if (rc == 0 && switch_to_direct) {
+        if (f->encryption) f->downstream_enc_direct = 1;
+        else if (f->allow_raw_vision) {
+            f->downstream_direct = 1;
+            tls13_mark_raw_direct(f->tls);
+        }
+    }
+    return rc;
+}
+
+static int udp_upstream_connect(udp_assoc_t *a, udp_flow_t *f, const vless_config_t *cfg,
+                                const char *req_host, uint16_t req_port, uint8_t cmd,
                                 const uint8_t *first_frame, size_t first_frame_len) {
     char err[256] = {0};
+    f->rx = malloc(UDP_STREAM_MAX);
+    if (!f->rx) {
+        connection_log_failure("UDP upstream alloc failed", NULL, connection_failure(ENOMEM));
+        return -1;
+    }
+    if (a->use_mux) {
+        vision_wrap_init(&f->vwrap, cfg->uuid);
+        vision_unpad_init(&f->vunpad, cfg->uuid);
+    }
     core_deadline_begin(g_connect_timeout_ms);
-    if (tls13_reality_connect(cfg, &a->tls, err, sizeof(err)) != 0) {
+    if (tls13_reality_connect(cfg, &f->tls, err, sizeof(err)) != 0) {
         connection_log_failure("UDP upstream connect failed", err, connection_failure(errno));
+        free(f->rx);
+        f->rx = NULL;
         core_deadline_end();
         return -1;
     }
     core_trace_stage(CORE_TRACE_PROTOCOL);
     if (cfg->encryption_enabled &&
-        vless_encryption_connect(cfg, a->tls, &a->encryption, err, sizeof(err)) != 0) {
+        vless_encryption_connect(cfg, f->tls, &f->encryption, err, sizeof(err)) != 0) {
         connection_log_failure("VLESS encryption handshake failed", err,
                                 core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_PROTOCOL, errno ? errno : EPROTO));
-        upstream_close(a->tls, a->encryption, NULL);
-        a->tls = NULL;
+        udp_flow_close(f, a->use_mux);
         core_deadline_end();
         return -1;
     }
-    if (vless_send_request_cmd(a->tls, a->encryption, cfg, a->target_host,
-                               a->target_port, 0x02) != 0) {
+    if (vless_send_request_cmd(f->tls, f->encryption, cfg, req_host,
+                               req_port, cmd) != 0) {
         connection_log_failure("VLESS UDP request send failed", NULL, connection_failure(errno));
-        upstream_close(a->tls, a->encryption, NULL);
-        a->tls = NULL;
+        udp_flow_close(f, a->use_mux);
         core_deadline_end();
         return -1;
     }
-    if (first_frame_len &&
-        upstream_write(a->tls, a->encryption, NULL, first_frame, first_frame_len) != 0) {
-        connection_log_failure("VLESS UDP first packet send failed", NULL, connection_failure(errno));
-        upstream_close(a->tls, a->encryption, NULL);
-        a->tls = NULL;
-        core_deadline_end();
-        return -1;
+    if (first_frame_len) {
+        core_relay_buffer_t wrapped = {0};
+        const uint8_t *data = first_frame;
+        size_t dlen = first_frame_len;
+        if (a->use_mux && f->vwrap.padding_active) {
+            if (vision_wrap_payload_buffer(&f->vwrap, first_frame, first_frame_len, &wrapped) != 0) {
+                core_relay_buffer_clear(&wrapped);
+                connection_log_failure("VLESS UDP first packet wrap failed", NULL, connection_failure(errno));
+                udp_flow_close(f, a->use_mux);
+                core_deadline_end();
+                return -1;
+            }
+            data = wrapped.data;
+            dlen = wrapped.length;
+        }
+        int wrc = upstream_write(f->tls, f->encryption, NULL, data, dlen);
+        core_relay_buffer_clear(&wrapped);
+        if (wrc != 0) {
+            connection_log_failure("VLESS UDP first packet send failed", NULL, connection_failure(errno));
+            udp_flow_close(f, a->use_mux);
+            core_deadline_end();
+            return -1;
+        }
     }
-    if (tls13_flush(a->tls)) {
+    if (tls13_flush(f->tls)) {
         connection_log_failure("VLESS UDP request flush failed", NULL, connection_failure(errno));
-        upstream_close(a->tls, a->encryption, NULL);
-        a->tls = NULL;
+        udp_flow_close(f, a->use_mux);
         core_deadline_end();
         return -1;
     }
-    vc_log_info("udp", "VLESS UDP request sent target=%s:%u", a->target_host, (unsigned)a->target_port);
-    if (tls13_start_relay(a->tls)) {
+    vc_log_info("udp", "VLESS UDP request sent cmd=%u target=%s:%u flow_target=%s:%u",
+                (unsigned)cmd, req_host, (unsigned)req_port, f->target_host, (unsigned)f->target_port);
+    if (tls13_start_relay(f->tls)) {
         connection_log_failure("VLESS UDP relay start failed", NULL, connection_failure(errno));
-        upstream_close(a->tls, a->encryption, NULL);
-        a->tls = NULL;
+        udp_flow_close(f, a->use_mux);
         core_deadline_end();
         return -1;
     }
-    a->response_pending = 1;
-    memset(&a->response, 0, sizeof(a->response));
+    f->state = 1;
+    f->response_pending = 1;
+    f->response_deadline = core_now_ms() + (uint64_t)g_connect_timeout_ms;
+    f->last_activity = core_now_ms();
+    memset(&f->response, 0, sizeof(f->response));
+    f->allow_raw_vision = a->use_mux && cfg->transport_mode == TRANSPORT_VISION && f->encryption == NULL;
+    core_deadline_end();
+    return 0;
+}
+
+/* ROUTE_ACTION_DIRECT: relay datagrams through a local UDP socket.
+ * The socket is connect()ed so recv() only yields packets from the
+ * target — no per-packet source filtering needed. */
+static int udp_direct_open(udp_flow_t *f, const char *host, uint16_t port) {
+    char service[8];
+    snprintf(service, sizeof(service), "%u", (unsigned)port);
+    struct addrinfo hints;
+    memset(&hints, 0, sizeof(hints));
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_DGRAM;
+    hints.ai_protocol = IPPROTO_UDP;
+    core_deadline_begin(g_connect_timeout_ms);
+    core_resolver_query_t *query = core_resolver_start(host, service, &hints);
+    if (!query) { core_deadline_end(); return -1; }
+    struct addrinfo *res = NULL;
+    int error = core_resolver_wait(query, &res);
+    core_resolver_release(query);
+    core_deadline_end();
+    if (error != 0 || !res) return -1;
+    int fd = -1;
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        fd = socket(ai->ai_family, ai->ai_socktype, ai->ai_protocol);
+        if (fd < 0) continue;
+        if (connect(fd, ai->ai_addr, ai->ai_addrlen) == 0) break;
+        close(fd);
+        fd = -1;
+    }
+    freeaddrinfo(res);
+    if (fd < 0) return -1;
+    f->direct = 1;
+    f->direct_fd = fd;
+    f->state = 1;
+    f->last_activity = core_now_ms();
+    vc_log_info("udp", "UDP direct flow opened for %s:%u", f->target_host, (unsigned)f->target_port);
     return 0;
 }
 
@@ -816,14 +1043,13 @@ static void udp_associate_run(client_ctx_t *ctx, int cfd) {
     udp_assoc_t a;
     memset(&a, 0, sizeof(a));
     a.cfd = cfd;
-    a.upstream_state = 0;
 
-    if (cfg->protocol != CORE_PROTOCOL_VLESS ||
-        strcmp(cfg->flow, "xtls-rprx-vision") == 0) {
+    if (cfg->protocol != CORE_PROTOCOL_VLESS) {
         socks5_send_failure(cfd, 0x07);
         close(cfd);
         return;
     }
+    a.use_mux = (strcmp(cfg->flow, "xtls-rprx-vision") == 0);
 
     a.udp_fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (a.udp_fd < 0) {
@@ -855,12 +1081,11 @@ static void udp_associate_run(client_ctx_t *ctx, int cfd) {
         return;
     }
 
-    a.rx = malloc(UDP_FRAME_MAX);
     a.udp_buf = malloc(UDP_RECV_BUF_SIZE);
-    a.tx_frame = malloc(UDP_FRAME_MAX);
+    a.tx_frame = malloc(UDP_STREAM_MAX);
     a.down_buf = malloc(UDP_FRAME_MAX + 300);
-    if (!a.rx || !a.udp_buf || !a.tx_frame || !a.down_buf) {
-        free(a.rx); free(a.udp_buf); free(a.tx_frame); free(a.down_buf);
+    if (!a.udp_buf || !a.tx_frame || !a.down_buf) {
+        free(a.udp_buf); free(a.tx_frame); free(a.down_buf);
         close(a.udp_fd);
         close(cfd);
         return;
@@ -870,77 +1095,163 @@ static void udp_associate_run(client_ctx_t *ctx, int cfd) {
     uint8_t rbuf[16384];
     int done = 0;
     while (!done) {
-        int tfd = (a.upstream_state == 1 && a.tls) ? tls13_get_fd(a.tls) : -1;
-        int write_wanted = tfd >= 0 && tls13_needs_write(a.tls);
-        struct pollfd fds[2] = {
-            {.fd = a.udp_fd, .events = POLLIN},
-            {.fd = tfd, .events = (short)(POLLIN | (write_wanted ? POLLOUT : 0))}
-        };
-        int idle_left = UDP_ASSOCIATE_IDLE_MS - (int)(core_now_ms() - last_activity);
-        if (idle_left < 0) idle_left = 0;
-        int tmo = tls13_idle_timeout(a.tls);
-        if (tmo < 0 || tmo > idle_left) tmo = idle_left;
-        int s = core_poll(fds, 2, tmo);
+        struct pollfd fds[2 + UDP_MAX_FLOWS];
+        int flow_slot[UDP_MAX_FLOWS];
+        int nfds = 0;
+        fds[nfds++] = (struct pollfd){ .fd = a.udp_fd, .events = POLLIN };
+        fds[nfds++] = (struct pollfd){ .fd = cfd,
+            .events = (short)(POLLIN | POLLHUP | POLLERR) };
+        for (int i = 0; i < UDP_MAX_FLOWS; i++) {
+            flow_slot[i] = -1;
+            udp_flow_t *f = &a.flows[i];
+            if (f->state != 1 || (!f->tls && !f->direct)) continue;
+            int tfd = f->direct ? f->direct_fd : tls13_get_fd(f->tls);
+            int write_wanted = !f->direct && tfd >= 0 && tls13_needs_write(f->tls);
+            flow_slot[i] = nfds;
+            fds[nfds++] = (struct pollfd){ .fd = tfd,
+                .events = (short)(POLLIN | (write_wanted ? POLLOUT : 0)) };
+        }
+
+        uint64_t now = core_now_ms();
+        int tmo = UDP_ASSOCIATE_IDLE_MS - (int)(now - last_activity);
+        if (tmo < 0) tmo = 0;
+        for (int i = 0; i < UDP_MAX_FLOWS; i++) {
+            udp_flow_t *f = &a.flows[i];
+            if (f->state != 1 || (!f->tls && !f->direct)) continue;
+            if (f->tls) {
+                int it = tls13_idle_timeout(f->tls);
+                if (it >= 0 && it < tmo) tmo = it;
+            }
+            if (f->response_pending) {
+                int64_t left = (int64_t)(f->response_deadline - now);
+                if (left < 0) left = 0;
+                if ((uint64_t)left < (uint64_t)tmo) tmo = (int)left;
+            }
+            int64_t fleft = (int64_t)(UDP_FLOW_IDLE_MS - (now - f->last_activity));
+            if (fleft < 0) fleft = 0;
+            if ((uint64_t)fleft < (uint64_t)tmo) tmo = (int)fleft;
+        }
+        int s = core_poll(fds, nfds, tmo);
         if (s < 0) {
             if (errno == EINTR) continue;
             break;
         }
-        if (core_now_ms() - last_activity >= (uint64_t)UDP_ASSOCIATE_IDLE_MS) break;
+        now = core_now_ms();
+        if (now - last_activity >= (uint64_t)UDP_ASSOCIATE_IDLE_MS) break;
+        if (fds[1].revents) break; /* TCP control connection closed */
 
-        if (a.upstream_state == 1 && a.tls) {
-            if (tls13_tick(a.tls) || tls13_flush(a.tls)) {
-                udp_assoc_fail(&a, "UDP upstream transport failure", errno);
-                break;
+        /* Per-flow housekeeping and upstream reads. */
+        for (int i = 0; i < UDP_MAX_FLOWS; i++) {
+            udp_flow_t *f = &a.flows[i];
+            if (f->state != 1) continue;
+            if (f->response_pending && now >= f->response_deadline) {
+                connection_log_failure("VLESS UDP response deadline expired", NULL,
+                                       core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_DEADLINE, ETIMEDOUT));
+                udp_flow_close(f, a.use_mux);
+                continue;
             }
-        }
-
-        if (a.response_pending && core_deadline_active() && !core_deadline_remaining()) {
-            connection_log_failure("VLESS UDP response deadline expired", NULL,
-                                   core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_DEADLINE, ETIMEDOUT));
-            break;
-        }
-
-        if (a.upstream_state == 1 && a.tls &&
-            (tls13_has_pending_app(a.tls) || vless_encryption_has_pending_input(a.encryption) ||
-             (fds[1].revents & (POLLIN | POLLHUP | POLLERR)))) {
-            last_activity = core_now_ms();
+            if (now - f->last_activity >= (uint64_t)UDP_FLOW_IDLE_MS ||
+                (!f->tls && !f->direct)) {
+                udp_flow_close(f, a.use_mux);
+                continue;
+            }
+            int slot = flow_slot[i];
+            if (slot < 0) continue;
+            if (f->direct) {
+                if (!(fds[slot].revents & (POLLIN | POLLHUP | POLLERR))) continue;
+                last_activity = now;
+                for (;;) {
+                    ssize_t dn = recv(f->direct_fd, rbuf, sizeof(rbuf), MSG_DONTWAIT);
+                    if (dn <= 0) break;
+                    f->last_activity = now;
+                    size_t hlen = udp_socks5_header(a.down_buf, f->target_host, f->target_port);
+                    if ((size_t)dn > UDP_FRAME_MAX - hlen) continue;
+                    memcpy(a.down_buf + hlen, rbuf, (size_t)dn);
+                    if (sendto(a.udp_fd, a.down_buf, hlen + (size_t)dn, 0,
+                               (struct sockaddr *)&a.client_addr,
+                               a.client_addr_len) < 0) {
+                        connection_log_failure("UDP client send failed", NULL,
+                                               connection_failure(errno));
+                        udp_flow_close(f, a.use_mux);
+                        break;
+                    }
+                }
+                continue;
+            }
+            if (tls13_tick(f->tls) || tls13_flush(f->tls)) {
+                connection_log_failure("UDP upstream transport failure", NULL, connection_failure(errno));
+                udp_flow_close(f, a.use_mux);
+                continue;
+            }
+            int raw_upstream = f->downstream_direct || f->downstream_enc_direct;
+            int flow_ready = (raw_upstream ? tls13_has_pending_raw(f->tls)
+                               : (tls13_has_pending_app(f->tls) ||
+                                  vless_encryption_has_pending_input(f->encryption))) ||
+                             (fds[slot].revents & (POLLIN | POLLHUP | POLLERR));
+            if (!flow_ready) continue;
+            last_activity = now;
+            f->last_activity = now;
             for (;;) {
                 size_t got = 0;
-                int rc = upstream_read(a.tls, a.encryption, NULL, rbuf, sizeof(rbuf), &got);
+                int rc;
+                if (f->downstream_direct) {
+                    rc = tls13_read_raw(f->tls, rbuf, sizeof(rbuf), &got);
+                } else if (f->downstream_enc_direct) {
+                    rc = vless_encryption_read_raw(f->encryption, rbuf, sizeof(rbuf), &got);
+                } else {
+                    rc = upstream_read(f->tls, f->encryption, NULL, rbuf, sizeof(rbuf), &got);
+                }
                 if (rc < 0) {
-                    udp_assoc_fail(&a, "UDP upstream read failed", errno);
+                    connection_log_failure("UDP upstream read failed", NULL, connection_failure(errno));
+                    udp_flow_close(f, a.use_mux);
                     break;
                 }
                 if (rc > 0 || !got) {
-                    if (!got && rc == 0) udp_assoc_fail(&a, "UDP upstream closed", 0);
+                    if (!got && rc == 0) {
+                        if (a.use_mux && !vision_unpad_complete(&f->vunpad)) {
+                            vc_log_error("connection", "truncated Vision UDP response");
+                        }
+                        connection_log_failure("UDP upstream closed", NULL, connection_failure(0));
+                        udp_flow_close(f, a.use_mux);
+                    }
                     break;
                 }
-                if (a.response_pending) {
+                if (f->response_pending) {
                     size_t consumed = 0;
-                    int parsed = vless_consume_response(&a.response, rbuf, got, &consumed);
+                    int parsed = vless_consume_response(&f->response, rbuf, got, &consumed);
                     if (parsed < 0) {
                         connection_log_failure("VLESS UDP response read failed", "invalid version",
                                                core_connection_error(CORE_TRACE_PROTOCOL, CORE_FAILURE_PROTOCOL, EPROTO));
-                        a.upstream_state = -1;
+                        udp_flow_close(f, a.use_mux);
                         break;
                     }
                     got -= consumed;
                     if (got) memmove(rbuf, rbuf + consumed, got);
                     if (!parsed) break;
-                    a.response_pending = 0;
-                    core_deadline_end();
+                    f->response_pending = 0;
                     core_trace_stage(CORE_TRACE_CARRY);
                     if (!got) break;
                 }
-                udp_assoc_rx_append(&a, rbuf, got);
-                vc_log_debug("udp", "upstream read %zu bytes (rx_len=%zu)", got, a.rx_len);
-                if (udp_assoc_rx_drain(&a)) {
-                    udp_assoc_fail(&a, "UDP client send failed", errno);
+                int feed_rc = a.use_mux ? udp_vision_feed(&a, f, rbuf, got)
+                                        : (udp_flow_rx_append(f, rbuf, got), 0);
+                vc_log_debug("udp", "upstream read %zu bytes (rx_len=%zu)", got, f->rx_len);
+                if (feed_rc) {
+                    udp_flow_close(f, a.use_mux);
                     break;
                 }
-                if (a.rx_len >= UDP_FRAME_MAX - sizeof(rbuf)) break;
+                int drc = udp_assoc_rx_drain(&a, f);
+                if (drc == -2) {
+                    vc_log_info("udp", "VLESS mux session ended by server");
+                    udp_flow_close(f, a.use_mux);
+                    break;
+                }
+                if (drc) {
+                    connection_log_failure("UDP client send failed", NULL, connection_failure(errno));
+                    udp_flow_close(f, a.use_mux);
+                    break;
+                }
+                if (f->rx_len >= UDP_STREAM_MAX - sizeof(rbuf)) break;
             }
-            if (a.upstream_state != 1) break;
         }
 
         if (!(fds[0].revents & POLLIN)) continue;
@@ -969,47 +1280,96 @@ static void udp_associate_run(client_ctx_t *ctx, int cfd) {
             size_t data_len = (size_t)n - data_off;
             if (data_len > 65535) continue;
 
-            a.tx_frame[0] = (uint8_t)(data_len >> 8);
-            a.tx_frame[1] = (uint8_t)data_len;
-            memcpy(a.tx_frame + 2, a.udp_buf + data_off, data_len);
-            size_t frame_len = data_len + 2;
+            const uint8_t *payload = a.udp_buf + data_off;
+            udp_flow_t *f = udp_flow_find(&a, host, port);
 
-            if (a.upstream_state == 0) {
+            if (!f) {
                 char routed_host[256];
                 int matched_rule = -1;
                 route_action_t route = routing_decide(&g_routing, host, port, NULL,
                                                       routed_host, sizeof(routed_host),
                                                       &matched_rule);
+                f = udp_flow_alloc(&a);
+                if (!f) {
+                    vc_log_debug("udp", "UDP flow table full, dropping %s:%u",
+                                 host, (unsigned)port);
+                    continue;
+                }
+                snprintf(f->target_host, sizeof(f->target_host), "%s", host);
+                f->target_port = port;
+                if (route == ROUTE_ACTION_DIRECT) {
+                    if (udp_direct_open(f, host, port) != 0 ||
+                        send(f->direct_fd, payload, data_len, 0) != (ssize_t)data_len) {
+                        vc_log_error("routing", "UDP direct send failed for %s:%u",
+                                     host, (unsigned)port);
+                        udp_flow_close(f, a.use_mux);
+                    }
+                    continue;
+                }
                 if (route != ROUTE_ACTION_PROXY) {
                     vc_log_error("routing", "UDP associate target %s:%u action=%s unsupported",
                                  host, (unsigned)port, routing_action_name(route));
-                    goto udp_done;
+                    memset(f, 0, sizeof(*f));
+                    continue;
                 }
-                snprintf(a.target_host, sizeof(a.target_host), "%s", host);
-                a.target_port = port;
-                a.upstream_state = udp_upstream_connect(&a, cfg, a.tx_frame, frame_len) == 0 ? 1 : -1;
-                if (a.upstream_state != 1) goto udp_done;
+                size_t frame_len = 0;
+                if (a.use_mux) {
+                    if (xudp_encode_new(a.tx_frame, UDP_STREAM_MAX, host, port,
+                                        payload, data_len, &frame_len) != 0) continue;
+                } else {
+                    if (data_len + 2 > UDP_STREAM_MAX) continue;
+                    a.tx_frame[0] = (uint8_t)(data_len >> 8);
+                    a.tx_frame[1] = (uint8_t)data_len;
+                    memcpy(a.tx_frame + 2, payload, data_len);
+                    frame_len = data_len + 2;
+                }
+                int crc = a.use_mux
+                    ? udp_upstream_connect(&a, f, cfg, "v1.mux.cool", 666, 0x03,
+                                           a.tx_frame, frame_len)
+                    : udp_upstream_connect(&a, f, cfg, host, port, 0x02,
+                                           a.tx_frame, frame_len);
+                if (crc != 0) {
+                    udp_flow_close(f, a.use_mux);
+                    continue;
+                }
                 continue;
             }
-            if (a.upstream_state != 1) continue;
-            if (strcmp(host, a.target_host) != 0 || port != a.target_port) continue;
 
-            if (!tls13_reserve_write(a.tls, UDP_FRAME_MAX)) continue;
-            int wrc = upstream_write(a.tls, a.encryption, NULL, a.tx_frame, frame_len);
-            tls13_release_write(a.tls);
-            if (wrc != 0 || tls13_flush(a.tls)) {
-                udp_assoc_fail(&a, "UDP upstream write failed", errno);
-                break;
+            if (f->state != 1 || (!f->tls && !f->direct)) continue;
+            if (f->direct) {
+                if (data_len > 65507) continue;
+                if (send(f->direct_fd, payload, data_len, 0) != (ssize_t)data_len) {
+                    connection_log_failure("UDP direct send failed", NULL,
+                                           connection_failure(errno));
+                    udp_flow_close(f, a.use_mux);
+                } else {
+                    f->last_activity = core_now_ms();
+                }
+                continue;
+            }
+            size_t frame_len = 0;
+            if (a.use_mux) {
+                if (xudp_encode_keep(a.tx_frame, UDP_STREAM_MAX, payload, data_len, &frame_len) != 0) continue;
+            } else {
+                if (data_len + 2 > UDP_STREAM_MAX) continue;
+                a.tx_frame[0] = (uint8_t)(data_len >> 8);
+                a.tx_frame[1] = (uint8_t)data_len;
+                memcpy(a.tx_frame + 2, payload, data_len);
+                frame_len = data_len + 2;
+            }
+            if (udp_upstream_send(&a, f, a.tx_frame, frame_len) != 0) {
+                connection_log_failure("UDP upstream write failed", NULL, connection_failure(errno));
+                udp_flow_close(f, a.use_mux);
+            } else {
+                f->last_activity = core_now_ms();
             }
         }
-        if (a.upstream_state == -1) break;
     }
 
-udp_done:
-    if (a.tls) {
-        upstream_close(a.tls, a.encryption, NULL);
+    for (int i = 0; i < UDP_MAX_FLOWS; i++) {
+        udp_flow_close(&a.flows[i], a.use_mux);
     }
-    free(a.rx); free(a.udp_buf); free(a.tx_frame); free(a.down_buf);
+    free(a.udp_buf); free(a.tx_frame); free(a.down_buf);
     close(a.udp_fd);
     close(cfd);
 }

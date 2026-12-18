@@ -64,7 +64,18 @@ int vless_build_request_cmd(uint8_t *packet, size_t cap, size_t *out_len, const 
         return -1;
     }
 
-    if (append_byte(packet, cap, &off, command) != 0 || append_byte(packet, cap, &off, (uint8_t)(target_port >> 8)) != 0 ||
+    if (append_byte(packet, cap, &off, command) != 0) {
+        return -1;
+    }
+
+    /* Mux (0x03) and Rvs (0x04) commands carry no address: the server
+     * hardcodes v1.mux.cool / v1.rvs.cool (xray encoding.go). */
+    if (command == 0x03 || command == 0x04) {
+        *out_len = off;
+        return 0;
+    }
+
+    if (append_byte(packet, cap, &off, (uint8_t)(target_port >> 8)) != 0 ||
         append_byte(packet, cap, &off, (uint8_t)(target_port & 0xFF)) != 0) {
         return -1;
     }
