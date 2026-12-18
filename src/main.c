@@ -1314,6 +1314,11 @@ static void udp_associate_run(client_ctx_t *ctx, int cfd) {
                 }
                 size_t frame_len = 0;
                 if (a.use_mux) {
+                    if (data_len > XUDP_MAX_PAYLOAD) {
+                        vc_log_debug("udp", "dropping oversized UDP datagram %zu > %d for %s:%u",
+                                     data_len, XUDP_MAX_PAYLOAD, host, (unsigned)port);
+                        continue;
+                    }
                     if (xudp_encode_new(a.tx_frame, UDP_STREAM_MAX, host, port,
                                         payload, data_len, &frame_len) != 0) continue;
                 } else {
@@ -1349,6 +1354,11 @@ static void udp_associate_run(client_ctx_t *ctx, int cfd) {
             }
             size_t frame_len = 0;
             if (a.use_mux) {
+                if (data_len > XUDP_MAX_PAYLOAD) {
+                    vc_log_debug("udp", "dropping oversized UDP datagram %zu > %d for %s:%u",
+                                 data_len, XUDP_MAX_PAYLOAD, f->target_host, (unsigned)f->target_port);
+                    continue;
+                }
                 if (xudp_encode_keep(a.tx_frame, UDP_STREAM_MAX, payload, data_len, &frame_len) != 0) continue;
             } else {
                 if (data_len + 2 > UDP_STREAM_MAX) continue;

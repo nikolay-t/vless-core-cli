@@ -53,7 +53,7 @@ size_t xudp_frame_bound(size_t payload_len, const char *host) {
 
 int xudp_encode_new(uint8_t *out, size_t cap, const char *host, uint16_t port,
                     const uint8_t *payload, size_t payload_len, size_t *out_len) {
-    if (payload_len > 65535 || !host || !port) return -1;
+    if (payload_len > XUDP_MAX_PAYLOAD || !host || !port) return -1;
     size_t alen = addr_len(host);
     if (!alen) return -1;
     /* metalen = session(2) + status(1) + option(1) + network(1) + port(2)
@@ -80,7 +80,7 @@ int xudp_encode_new(uint8_t *out, size_t cap, const char *host, uint16_t port,
 
 int xudp_encode_keep(uint8_t *out, size_t cap,
                      const uint8_t *payload, size_t payload_len, size_t *out_len) {
-    if (payload_len > 65535) return -1;
+    if (payload_len > XUDP_MAX_PAYLOAD) return -1;
     /* metalen = session(2) + status(1) + option(1) */
     size_t total = 2 + 4 + 2 + payload_len;
     if (total > cap) return -1;

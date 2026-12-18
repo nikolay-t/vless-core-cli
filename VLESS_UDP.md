@@ -91,7 +91,7 @@ Date: 2026-10-14, updated 2026-12-18
 - Failure isolation: a failed flow connect/read/write/idle-timeout closes
   only that flow; the association survives. Non-PROXY routes and a full
   flow table drop the datagram instead of tearing down.
-- Per-flow idle timeout 120 s; response-header deadline is per-flow
+- Per-flow idle timeout 300 s; response-header deadline is per-flow
   (`response_deadline = connect_time + connect_timeout`).
 - `ROUTE_ACTION_DIRECT`: `udp_direct_open()` resolves via `core_resolver`
   and opens a connected local UDP socket per flow — replies are
@@ -112,6 +112,12 @@ Frame layout (Mux.Cool-compatible, session id always 0):
 - `metalen` counts sid+status+option+metadata (verified byte-for-byte against
   xray `xudp.go PacketWriter`: `l = eb.Len() - 2`).
 - `xudp_next_frame()` incrementally decodes server→client frames.
+- **Size cap**: `XUDP_MAX_PAYLOAD = 8000`. The server-side mux
+  `PacketReader` hard-fails packets >8192 bytes ("packet size too large")
+  and kills the whole mux session; oversized datagrams are dropped at the
+  encode call sites (debug-logged) instead of being framed — matching
+  xray's `PacketWriter` silent-drop. Headroom covers max XUDP metadata
+  (~280B for a 255-byte domain).
 
 ### `src/main.c` — mux mode in `udp_associate_run()`
 
@@ -165,3 +171,5 @@ Frame layout (Mux.Cool-compatible, session id always 0):
       agnostic so expected fine.
 - [x] `fp=chrome` works — verified with in-tree OpenSSL 3.5.10 static
       build (`X25519MLKEM768` negotiated; TCP+UDP OK on REALITY+vision).
+- [x] Oversized-datagram guard — mux sessions die server-side on packets
+      >8192B; client now drops them (`XUDP_MAX_PAYLOAD=8000`).

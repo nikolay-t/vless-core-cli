@@ -31,6 +31,13 @@
 #define XUDP_OPT_DATA 1
 #define XUDP_NETWORK_UDP 2
 #define XUDP_MAX_META 512
+/* Server-side mux PacketReader rejects UDP packets larger than buf.Size
+ * (8192) with "packet size too large", killing the whole session. The
+ * limit applies to the packet payload; XUDP framing adds up to ~280 bytes
+ * of metadata on top, so cap payloads well below 8192. Datagrams above
+ * this must be dropped, not framed (xray PacketWriter drops oversized
+ * payloads silently too). */
+#define XUDP_MAX_PAYLOAD 8000
 
 /* Upper bound for an encoded packet. */
 size_t xudp_frame_bound(size_t payload_len, const char *host);
